@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# tierlm-lxc.sh — run as root on the Proxmox VE host (8.1+).
+# Creates a Debian LXC, builds tierlm from source inside it (per
+# https://github.com/EHTi-Chad/tierlm/blob/main/docs/BUILD.md) and installs
+# a systemd service for it.
+#
+# Usage examples:
+#   ./tierlm-lxc.sh                      # CPU only
+#   BACKEND=vulkan ./tierlm-lxc.sh       # Intel / AMD GPU via /dev/dri
+#   BACKEND=cuda   ./tierlm-lxc.sh       # NVIDIA GPU (driver must be on the host)
+#
+# Override any setting below by exporting it first (CTID=210 CORES=12 ...).
+
+set -euo pipefail
+
+# ---------- settings ----------
+BACKEND="${BACKEND:-cpu}"                 # cpu | vulkan | cuda
+CTID="${CTID:-$(pvesh get /cluster/nextid)}"
+CT_HOSTNAME="${CT_HOSTNAME:-tierlm}"
+CORES="${CORES:-8}"
+RAM_MB="${RAM_MB:-16384}"                 # compiling CUDA/Vulkan shaders needs RAM
+SWAP_MB="${SWAP_MB:-2048}"
+DISK_GB="${DISK_GB:-80}"                  # models are big; 80 GB is a floor
+STORAGE="${STORAGE:-local-lvm}"           # rootfs storage
+TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
+BRIDGE="${BRIDGE:-vmbr0}"
+DEBIAN_RELEASE="${DEBIAN_RELEASE:-12}"    # template + NVIDIA CUDA repo version
+PORT="${PORT:-8080}"
+CUDA_PKG="${CUDA_PKG:-cuda-toolkit-13-0}" # use cuda-toolkit-12-9 for Volta/older
+CUDA_ARCH="${CUDA_ARCH:-}"                # e.g. 75, 86, 89, 120; empty = auto-detect
+SSH_KEY_FILE="${SSH_KEY_FILE:-}"          # optional: path to a public key for root
+
+# ---------- sanity ----------
+[[ $EUID -eq 0 ]] || { echo "Run as root on the Proxmox host." >&2; exit 1; }
+command -v pct >/dev/null || { echo "pct not found - run this on a Proxmox host." >&2; exit 1; }
+case "$BACKEND" in cpu|vulkan|cuda) ;; *) echo "BACKEND must be cpu, vulkan or cuda" >&2; exit 1 ;; esac
+
+NV_VER=""
+if [[ "$BACKEND" == "cuda" ]]; then
+  [[ -r /sys/module/nvidia/version ]] || { echo "NVIDIA driver not loaded on the host (no /sys/module/nvidia/version)." >&2; exit 1; }
+  NV_VER="$(cat /sys/module/nvidia/version)"
+  # make sure the uvm device nodes exist
+  command -v nvidia-modprobe >/dev/null && nvidia-modprobe -u -c0 || true
+  if [[ -z "$CUDA_ARCH" ]] && command -v nvidia-smi >/dev/null; then
+    CUDA_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ' || true)"
+  fi
+  echo ">> NVIDIA driver $NV_VER, CUDA arch: ${CUDA_ARCH:-all (slow build)}"
+fi
+if [[ "$BACKEND" == "vulkan" && ! -d /dev/dri ]]; then
+  echo "No /dev/dri on the host - no GPU available for Vulkan." >&2; exit 1
+fi
+
+# ---------- template ----------
+echo ">> Looking for a Debian $DEBIAN_RELEASE template"
+pveam update >/dev/null
+TEMPLATE="$(pveam available --section system | awk '{print $2}' | grep "^debian-${DEBIAN_RELEASE}-standard" | sort -V | tail -1)"
+[[ -n "$TEMPLATE" ]] || { echo "No debian-${DEBIAN_RELEASE}-standard template found." >&2; exit 1; }
+if ! pveam list "$TEMPLATE_STORAGE" | grep -q "$TEMPLATE"; then
+  pveam download "$TEMPLATE_STORAGE" "$TEMPLATE"
+fi
+
+# ---------- create container ----------
+echo ">> Creating CT $CTID ($CT_HOSTNAME)"
+CREATE_ARGS=(
+  "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE}"
+  --hostname "$CT_HOSTNAME"
+  --cores "$CORES" --memory "$RAM_MB" --swap "$SWAP_MB"
+  --rootfs "${STORAGE}:${DISK_GB}"
+  --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp"
+  --unprivileged 1 --onboot 1
+  --features nesting=1
+)
+[[ -n "$SSH_KEY_FILE" ]] && CREATE_ARGS+=(--ssh-public-keys "$SSH_KEY_FILE")
+pct create "${CREATE_ARGS[@]}"
+
+# ---------- GPU passthrough ----------
+idx=0
+add_dev() { pct set "$CTID" "-dev${idx}" "$1,mode=0666"; idx=$((idx+1)); }
+if [[ "$BACKEND" == "vulkan" ]]; then
+  for d in /dev/dri/renderD*; do [[ -e "$d" ]] && add_dev "$d"; done
+elif [[ "$BACKEND" == "cuda" ]]; then
+  for d in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+    [[ -e "$d" ]] && add_dev "$d"
+  done
+fi
+
+pct start "$CTID"
+
+echo ">> Waiting for network in CT $CTID"
+for _ in $(seq 1 60); do
+  pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1 && break
+  sleep 2
+done
+pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null || { echo "Container has no network/DNS." >&2; exit 1; }
+
+# ---------- in-container installer ----------
+INNER="$(mktemp)"
+trap 'rm -f "$INNER"' EXIT
+cat > "$INNER" <<'INNER_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y build-essential cmake git ninja-build ca-certificates wget curl pkg-config socat
+
+case "$BACKEND" in
+  vulkan)
+    apt-get install -y libvulkan-dev glslc mesa-vulkan-drivers vulkan-tools
+    CMAKE_ARGS="-DTIERLM_VULKAN=ON"
+    ;;
+  cuda)
+    # 1) userspace driver libs matching the host's kernel driver (no kernel module)
+    wget -q "https://download.nvidia.com/XFree86/Linux-x86_64/${NV_VER}/NVIDIA-Linux-x86_64-${NV_VER}.run" -O /tmp/nvidia.run
+    sh /tmp/nvidia.run --silent --no-kernel-modules --no-questions --no-install-compat32-libs --no-x-check || {
+      echo "NVIDIA userspace install failed; see /var/log/nvidia-installer.log" >&2; exit 1; }
+    rm -f /tmp/nvidia.run
+    # 2) CUDA toolkit only, from NVIDIA's repo
+    . /etc/os-release
+    wget -q "https://developer.download.nvidia.com/compute/cuda/repos/debian${VERSION_ID}/x86_64/cuda-keyring_1.1-1_all.deb" -O /tmp/cuda-keyring.deb
+    dpkg -i /tmp/cuda-keyring.deb && rm -f /tmp/cuda-keyring.deb
+    apt-get update
+    apt-get install -y "$CUDA_PKG"
+    export PATH=/usr/local/cuda/bin:$PATH
+    CMAKE_ARGS="-DTIERLM_CUDA=ON"
+    [ -n "${CUDA_ARCH:-}" ] && CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH}"
+    ;;
+  *)
+    CMAKE_ARGS=""
+    ;;
+esac
+
+# get + build
+if [ ! -d /opt/tierlm/.git ]; then
+  git clone --recurse-submodules https://github.com/EHTi-Chad/tierlm.git /opt/tierlm
+fi
+cd /opt/tierlm
+mkdir -p models
+# shellcheck disable=SC2086
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release $CMAKE_ARGS
+cmake --build build
+
+echo "---- detected devices ----"
+./build/tierlm-devices || true
+
+# update helper
+cat > /usr/local/bin/update-tierlm <<UPD
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH=/usr/local/cuda/bin:\$PATH
+cd /opt/tierlm
+git pull
+git submodule update
+cmake --build build
+systemctl restart tierlm
+UPD
+chmod +x /usr/local/bin/update-tierlm
+
+# service: expose on the LAN. Use --host if the server supports it,
+# otherwise bind to localhost on PORT+1 and forward with socat.
+EXTRA_UNIT=""
+if timeout 5 ./build/tierlm-server --help 2>&1 | grep -q -- '--host'; then
+  EXEC="/opt/tierlm/build/tierlm-server --host 0.0.0.0 --port ${PORT}"
+else
+  INNER_PORT=$((PORT+1))
+  EXEC="/opt/tierlm/build/tierlm-server --port ${INNER_PORT}"
+  cat > /etc/systemd/system/tierlm-forward.service <<FWD
+[Unit]
+Description=Forward LAN port ${PORT} to tierlm
+After=tierlm.service
+Requires=tierlm.service
+
+[Service]
+ExecStart=/usr/bin/socat TCP-LISTEN:${PORT},fork,reuseaddr TCP:127.0.0.1:${INNER_PORT}
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+FWD
+  EXTRA_UNIT="tierlm-forward"
+fi
+
+cat > /etc/systemd/system/tierlm.service <<SVC
+[Unit]
+Description=tierlm LLM server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=/opt/tierlm
+ExecStart=${EXEC}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+SVC
+
+systemctl daemon-reload
+systemctl enable --now tierlm ${EXTRA_UNIT}
+INNER_EOF
+
+pct push "$CTID" "$INNER" /root/install-tierlm.sh --perms 0755
+pct exec "$CTID" -- env \
+  BACKEND="$BACKEND" CUDA_PKG="$CUDA_PKG" CUDA_ARCH="$CUDA_ARCH" \
+  NV_VER="$NV_VER" PORT="$PORT" \
+  bash /root/install-tierlm.sh
+
+IP="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}')"
+cat <<DONE
+
+================================================================
+ tierlm is installed in CT $CTID ($CT_HOSTNAME), backend: $BACKEND
+ Open:    http://${IP:-<container-ip>}:${PORT}
+ Shell:   pct enter $CTID
+ Logs:    pct exec $CTID -- journalctl -u tierlm -f
+ Update:  pct exec $CTID -- update-tierlm
+ Models:  /opt/tierlm/models  (use "Get models" in the web UI)
+ NOTE: there is no authentication - keep it on your LAN.
+================================================================
+DONE
