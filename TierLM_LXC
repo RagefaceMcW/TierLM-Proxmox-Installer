@@ -35,6 +35,29 @@ SSH_KEY_FILE="${SSH_KEY_FILE:-}"          # optional: path to a public key for r
 command -v pct >/dev/null || { echo "pct not found - run this on a Proxmox host." >&2; exit 1; }
 case "$BACKEND" in cpu|vulkan|cuda) ;; *) echo "BACKEND must be cpu, vulkan or cuda" >&2; exit 1 ;; esac
 
+# ---------- root credentials ----------
+# Set ROOT_PASSWORD (and optionally SSH_ROOT_PASSWORD_LOGIN=yes|no) to skip the prompts.
+ROOT_PASSWORD="${ROOT_PASSWORD:-}"
+SSH_ROOT_PASSWORD_LOGIN="${SSH_ROOT_PASSWORD_LOGIN:-}"
+if [[ -z "$ROOT_PASSWORD" ]]; then
+  [[ -t 0 ]] || { echo "No terminal for the password prompt; set ROOT_PASSWORD." >&2; exit 1; }
+  while true; do
+    read -r -s -p "Set root password for the container: " pw1; echo
+    read -r -s -p "Confirm root password: " pw2; echo
+    if [[ -z "$pw1" ]]; then echo "Password cannot be empty."; continue; fi
+    if [[ "$pw1" != "$pw2" ]]; then echo "Passwords do not match, try again."; continue; fi
+    ROOT_PASSWORD="$pw1"; break
+  done
+fi
+if [[ -z "$SSH_ROOT_PASSWORD_LOGIN" ]]; then
+  if [[ -t 0 ]]; then
+    read -r -p "Allow root login with this password over SSH? [y/N]: " ans
+    [[ "$ans" =~ ^[Yy] ]] && SSH_ROOT_PASSWORD_LOGIN=yes || SSH_ROOT_PASSWORD_LOGIN=no
+  else
+    SSH_ROOT_PASSWORD_LOGIN=no
+  fi
+fi
+
 NV_VER=""
 if [[ "$BACKEND" == "cuda" ]]; then
   [[ -r /sys/module/nvidia/version ]] || { echo "NVIDIA driver not loaded on the host (no /sys/module/nvidia/version)." >&2; exit 1; }
@@ -93,9 +116,26 @@ for _ in $(seq 1 60); do
 done
 pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null || { echo "Container has no network/DNS." >&2; exit 1; }
 
-# ---------- in-container installer ----------
+# ---------- set root password (via a temp file so it never shows in ps) ----------
+PWFILE="$(mktemp)"
 INNER="$(mktemp)"
-trap 'rm -f "$INNER"' EXIT
+trap 'rm -f "$INNER" "$PWFILE"' EXIT
+chmod 600 "$PWFILE"
+printf 'root:%s\n' "$ROOT_PASSWORD" > "$PWFILE"
+pct push "$CTID" "$PWFILE" /root/.pw --perms 0600
+pct exec "$CTID" -- bash -c 'chpasswd < /root/.pw; rm -f /root/.pw'
+unset ROOT_PASSWORD
+
+if [[ "$SSH_ROOT_PASSWORD_LOGIN" == "yes" ]]; then
+  pct exec "$CTID" -- bash -c '
+    export DEBIAN_FRONTEND=noninteractive
+    command -v sshd >/dev/null || { apt-get update -qq && apt-get install -y openssh-server; }
+    mkdir -p /etc/ssh/sshd_config.d
+    printf "PermitRootLogin yes\nPasswordAuthentication yes\n" > /etc/ssh/sshd_config.d/10-root-password.conf
+    systemctl enable --now ssh && systemctl restart ssh'
+fi
+
+# ---------- in-container installer ----------
 cat > "$INNER" <<'INNER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -213,6 +253,7 @@ cat <<DONE
  tierlm is installed in CT $CTID ($CT_HOSTNAME), backend: $BACKEND
  Open:    http://${IP:-<container-ip>}:${PORT}
  Shell:   pct enter $CTID
+ Login:   root / the password you set$( [[ "$SSH_ROOT_PASSWORD_LOGIN" == "yes" ]] && echo " (SSH: ssh root@${IP:-<container-ip>})" )
  Logs:    pct exec $CTID -- journalctl -u tierlm -f
  Update:  pct exec $CTID -- update-tierlm
  Models:  /opt/tierlm/models  (use "Get models" in the web UI)
