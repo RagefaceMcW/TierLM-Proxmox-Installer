@@ -5,7 +5,7 @@
 # a systemd service for it.
 #
 # Usage examples:
-#   ./tierlm-lxc.sh                      # CPU only
+#   ./tierlm-lxc.sh                      # CPU only (prompts for root password)
 #   BACKEND=vulkan ./tierlm-lxc.sh       # Intel / AMD GPU via /dev/dri
 #   BACKEND=cuda   ./tierlm-lxc.sh       # NVIDIA GPU (driver must be on the host)
 #
@@ -29,6 +29,8 @@ PORT="${PORT:-8080}"
 CUDA_PKG="${CUDA_PKG:-cuda-toolkit-13-0}" # use cuda-toolkit-12-9 for Volta/older
 CUDA_ARCH="${CUDA_ARCH:-}"                # e.g. 75, 86, 89, 120; empty = auto-detect
 SSH_KEY_FILE="${SSH_KEY_FILE:-}"          # optional: path to a public key for root
+ROOT_PASSWORD="${ROOT_PASSWORD:-}"        # empty = prompt (or skip if non-interactive)
+HAVE_PW=0
 
 # ---------- sanity ----------
 [[ $EUID -eq 0 ]] || { echo "Run as root on the Proxmox host." >&2; exit 1; }
@@ -48,6 +50,19 @@ if [[ "$BACKEND" == "cuda" ]]; then
 fi
 if [[ "$BACKEND" == "vulkan" && ! -d /dev/dri ]]; then
   echo "No /dev/dri on the host - no GPU available for Vulkan." >&2; exit 1
+fi
+
+# ---------- root credentials ----------
+if [[ -z "$ROOT_PASSWORD" && -t 0 ]]; then
+  echo ">> Set the root login password for the container"
+  while true; do
+    read -rsp "Root password (leave empty to skip; use 'pct enter' instead): " ROOT_PASSWORD; echo
+    [[ -z "$ROOT_PASSWORD" ]] && break
+    read -rsp "Confirm password: " _pw2; echo
+    [[ "$ROOT_PASSWORD" == "$_pw2" ]] && break
+    echo "Passwords don't match, try again." >&2
+  done
+  unset _pw2
 fi
 
 # ---------- template ----------
@@ -92,6 +107,20 @@ for _ in $(seq 1 60); do
   sleep 2
 done
 pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null || { echo "Container has no network/DNS." >&2; exit 1; }
+
+# ---------- root password + SSH ----------
+if [[ -n "$ROOT_PASSWORD" ]]; then
+  echo ">> Setting root password"
+  # password goes over stdin so it never shows in ps or the Proxmox task log
+  printf 'root:%s\n' "$ROOT_PASSWORD" | pct exec "$CTID" -- chpasswd
+  HAVE_PW=1
+  pct exec "$CTID" -- bash -c '
+    mkdir -p /etc/ssh/sshd_config.d
+    printf "PermitRootLogin yes\nPasswordAuthentication yes\n" > /etc/ssh/sshd_config.d/10-root-login.conf
+    systemctl restart ssh 2>/dev/null || systemctl restart sshd
+  ' || echo "Warning: could not enable SSH root password login (is openssh-server installed?)." >&2
+fi
+unset ROOT_PASSWORD
 
 # ---------- in-container installer ----------
 INNER="$(mktemp)"
@@ -207,11 +236,17 @@ pct exec "$CTID" -- env \
   bash /root/install-tierlm.sh
 
 IP="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}')"
+if [[ "$HAVE_PW" == "1" ]]; then
+  LOGIN_NOTE="root (password you set) - ssh root@${IP:-<container-ip>}"
+else
+  LOGIN_NOTE="no root password set - use: pct enter $CTID"
+fi
 cat <<DONE
 
 ================================================================
  tierlm is installed in CT $CTID ($CT_HOSTNAME), backend: $BACKEND
  Open:    http://${IP:-<container-ip>}:${PORT}
+ Login:   $LOGIN_NOTE
  Shell:   pct enter $CTID
  Logs:    pct exec $CTID -- journalctl -u tierlm -f
  Update:  pct exec $CTID -- update-tierlm
